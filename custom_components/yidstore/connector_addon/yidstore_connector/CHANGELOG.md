@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.3
+
+- Updates an app put in /addons by hand under any folder name, as long as it is the only copy of that app. Stops only when several folders hold the same app.
+
 ## 1.3.2
 
 - Updates an app that was put in /addons by hand under its repository name (for example /addons/pifleet-addon), instead of stopping with "YidStore did not install". Folders named after another app are still never touched.
