@@ -635,6 +635,7 @@ async def install_app(hass, entry_id: str, owner: str, repo: str, update: bool,
             raise RuntimeError("This app is not available")
         if not connector_online():
             raise RuntimeError("The YidStore Connector add-on is not running")
+        await connector_current_for_job(hass)
 
         _set_task(app_id, "downloading", action=action)
         use_ref = ref or await _default_ref(client, owner, repo)
@@ -876,27 +877,67 @@ def _bundled_connector_version() -> str | None:
         return None
 
 
-async def ensure_connector_current(hass) -> bool:
-    """Update the connector from the built-in store when this integration
-    ships a newer one. Returns True when an update was started."""
-    bundled = await hass.async_add_executor_job(_bundled_connector_version)
-    if not bundled:
-        return False
-    addon = next(
+async def _connector_addon(hass) -> dict | None:
+    return next(
         (a for a in await _installed_addons(hass)
          if str(a.get("slug", "")).lower().endswith(f"_{CONNECTOR_SLUG}")
          and not str(a.get("slug", "")).startswith("local_")),
         None,
     )
+
+
+async def ensure_connector_current(hass, raise_on_error: bool = False) -> bool:
+    """Update the connector from the built-in store when this integration
+    ships a newer one. Returns True when an update was started."""
+    bundled = await hass.async_add_executor_job(_bundled_connector_version)
+    if not bundled:
+        return False
+    addon = await _connector_addon(hass)
     if not addon or not _is_newer(bundled, addon.get("version")):
         return False
     await hass.async_add_executor_job(_publish_store, _store_root(hass))
     await _store_reload(hass)
     _LOGGER.info("Updating the YidStore Connector to %s", bundled)
     ok, err = await _install_or_update(hass, addon["slug"], update=True)
+    if not ok and "no update" in (err or "").lower():
+        # The Supervisor had not read the new store yet: once more.
+        await asyncio.sleep(3)
+        await _store_reload(hass)
+        ok, err = await _install_or_update(hass, addon["slug"], update=True)
     if not ok:
         _LOGGER.warning("Could not update the YidStore Connector: %s", err)
+        if raise_on_error:
+            raise RuntimeError(
+                f"Could not update the YidStore Connector to {bundled}: {err or 'unknown error'}. "
+                "Update it from Settings → Add-ons, then try again."
+            )
     return ok
+
+
+async def connector_current_for_job(hass) -> None:
+    """Make sure the connector that runs an app job is the bundled version.
+
+    Before 1.8.4 the connector was only updated a few minutes after Home
+    Assistant started (and every 6 hours), so a job sent right after updating
+    YidStore ran on the old connector. Now every install/update first brings
+    the connector up to date and waits until the new one checks in.
+    """
+    started = time.time()
+    if not await ensure_connector_current(hass, raise_on_error=True):
+        return
+    bundled = await hass.async_add_executor_job(_bundled_connector_version)
+    deadline = started + 300
+    while time.time() < deadline:
+        addon = await _connector_addon(hass) or {}
+        if (not _is_newer(bundled, addon.get("version"))
+                and addon.get("state") == "started"
+                and _CONNECTOR_STATE.get("last_seen", 0.0) > started):
+            return
+        await asyncio.sleep(3)
+    raise RuntimeError(
+        f"The YidStore Connector was updated to {bundled} but has not come back yet. "
+        "Check that it is running, then try again."
+    )
 
 
 async def stage_app_updates(hass, entry_id: str) -> list[str]:

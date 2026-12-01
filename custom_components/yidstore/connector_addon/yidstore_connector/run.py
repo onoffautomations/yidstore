@@ -166,11 +166,18 @@ def _target_folder(default: Path, slug: str | None, repo: str = "") -> tuple[Pat
         return default, []
     mine = [f for f in existing if _ours(f, default.name, slug, repo)]
     foreign = [f for f in existing if f not in mine]
+    if len(existing) == 1 and foreign:
+        # The only copy of this exact app (its config declares the same
+        # slug, so Home Assistant sees it as this app) was put there by
+        # hand under another name. Update it where it is; it gets the
+        # marker so it counts as YidStore's from now on.
+        log(f"Updating {slug} in /addons/{foreign[0].name} (installed by hand)")
+        return foreign[0], []
     if foreign:
         raise RuntimeError(
             f"The app '{slug}' is already installed in /addons/{foreign[0].name}, "
-            "which YidStore did not install and is not named after this app. "
-            "Remove or rename that folder first to install it from YidStore."
+            "which YidStore did not install, and other copies of it exist. "
+            "Remove the copies you do not use first to install it from YidStore."
         )
     others = [f for f in mine if f != default]
     if others:
