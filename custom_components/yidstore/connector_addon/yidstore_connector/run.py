@@ -131,20 +131,28 @@ def _folders_with_slug(slug: str | None) -> list[Path]:
     return found
 
 
-def _ours(folder: Path, job_slug: str, addon_slug: str | None) -> bool:
+def _norm(name: str) -> str:
+    """Folder/repo name compared the way YidStore builds app slugs."""
+    return re.sub(r"[^a-z0-9_]", "_", name.lower().replace("-", "_"))
+
+
+def _ours(folder: Path, job_slug: str, addon_slug: str | None, repo: str = "") -> bool:
     """A folder YidStore may update or replace.
 
-    Folders YidStore installed carry a marker file. Older installs have no
-    marker but sit in the folder named after the app, so the folder name is
-    accepted too. Anything else in /addons belongs to the user (or another
-    store) and is never overwritten or removed.
+    Folders YidStore installed carry a marker file. Older installs, and
+    copies put in by hand from the same repository, have no marker but sit
+    in a folder named after the app or its repository (``pifleet-addon`` for
+    the repository ``pifleet-addon``, slug ``pifleet_addon``), so those names
+    are accepted too. Anything else in /addons belongs to the user (or
+    another store) and is never overwritten or removed.
     """
     if (folder / MARKER).is_file():
         return True
-    return folder.name in {job_slug, addon_slug or ""}
+    names = {n for n in (job_slug, addon_slug or "", repo) if n}
+    return folder.name in names or _norm(folder.name) in {_norm(n) for n in names}
 
 
-def _target_folder(default: Path, slug: str | None) -> tuple[Path, list[Path]]:
+def _target_folder(default: Path, slug: str | None, repo: str = "") -> tuple[Path, list[Path]]:
     """Where the app goes, and copies to remove.
 
     An app that is already installed is updated in ITS folder, so Home
@@ -156,12 +164,13 @@ def _target_folder(default: Path, slug: str | None) -> tuple[Path, list[Path]]:
     existing = _folders_with_slug(slug)
     if not existing:
         return default, []
-    mine = [f for f in existing if _ours(f, default.name, slug)]
+    mine = [f for f in existing if _ours(f, default.name, slug, repo)]
     foreign = [f for f in existing if f not in mine]
     if foreign:
         raise RuntimeError(
             f"The app '{slug}' is already installed in /addons/{foreign[0].name}, "
-            "which YidStore did not install. Remove that folder first to install it from YidStore."
+            "which YidStore did not install and is not named after this app. "
+            "Remove or rename that folder first to install it from YidStore."
         )
     others = [f for f in mine if f != default]
     if others:
@@ -188,7 +197,7 @@ def install(job: dict, require_existing: bool = False) -> dict:
         addon_slug = _config_slug(src)
 
         ADDONS_DIR.mkdir(parents=True, exist_ok=True)
-        dest, dupes = _target_folder(ADDONS_DIR / job["slug"], addon_slug)
+        dest, dupes = _target_folder(ADDONS_DIR / job["slug"], addon_slug, str(job.get("repo") or ""))
         if require_existing and not dest.is_dir():
             raise RuntimeError("Not installed here; nothing staged")
         staging = ADDONS_DIR / f".{dest.name}.new"

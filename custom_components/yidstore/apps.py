@@ -262,7 +262,8 @@ def _pending_jobs() -> list[dict]:
         ):
             job["status"] = "sent"
             job["sent"] = now
-            out.append({"id": job["id"], "action": job["action"], "slug": job["slug"]})
+            out.append({"id": job["id"], "action": job["action"], "slug": job["slug"],
+                        "repo": job.get("repo") or ""})
     return out
 
 
