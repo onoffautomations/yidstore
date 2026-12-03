@@ -130,32 +130,114 @@ def _is_newer(latest: str | None, installed: str | None) -> bool:
 # Supervisor API
 # ---------------------------------------------------------------------------
 
-def supervisor_available(hass) -> bool:
-    if os.environ.get("SUPERVISOR_TOKEN"):
-        return True
-    try:
-        from homeassistant.components.hassio import is_hassio
+# Home Assistant 2026.12 moved Core's own Supervisor traffic to a Unix socket
+# (``SUPERVISOR_SOCKET``). Calls that still send Core's ``SUPERVISOR_TOKEN``
+# over TCP raise a Supervisor repair, and stop working in 2027.6. So:
+#   1. HA 2026.12+: reuse Core's own connection (hassio
+#      ``get_supervisor_connection``), the transport ``get_supervisor_client``
+#      is built on. On the socket it sends no token at all.
+#   2. Socket offered but no such helper: talk to the socket ourselves.
+#   3. Older HA without a socket: the token over TCP, as before. Only here is
+#      the token used, and these versions do not deprecate it.
+_ENV_SOCKET = "SUPERVISOR_SOCKET"
+_ENV_TOKEN = "SUPERVISOR_TOKEN"
+_LEGACY_BASE_URL = "http://supervisor"
+_SOCKET_BASE_URL = "http://localhost"
+_SOCKET_SESSION_KEY = f"{DOMAIN}_supervisor_socket_session"
 
-        if is_hassio(hass):
-            return True
+
+def supervisor_available(hass) -> bool:
+    if os.environ.get(_ENV_SOCKET):
+        return True
+    # is_hassio: homeassistant.helpers.hassio on newer Home Assistant,
+    # homeassistant.components.hassio on older releases.
+    for module in ("homeassistant.helpers.hassio", "homeassistant.components.hassio"):
+        try:
+            is_hassio = getattr(__import__(module, fromlist=["is_hassio"]), "is_hassio")
+            if is_hassio(hass):
+                return True
+            break
+        except Exception:
+            continue
+    if "hassio" in hass.config.components:
+        return True
+    # Older Home Assistant (no socket): the token is how Core reaches it.
+    return bool(os.environ.get(_ENV_TOKEN))
+
+
+def _core_connection(hass):
+    """Core's own Supervisor connection (HA 2026.12+), or None."""
+    try:
+        from homeassistant.components.hassio.handler import get_supervisor_connection
+    except Exception:
+        return None
+    try:
+        return get_supervisor_connection(hass)
+    except Exception as exc:
+        _LOGGER.debug("Core Supervisor connection unavailable: %s", exc)
+        return None
+
+
+def _socket_session(hass, socket_path: str):
+    """Our own session on the Supervisor socket, shared and closed with HA."""
+    import aiohttp
+
+    sess = hass.data.get(_SOCKET_SESSION_KEY)
+    if sess is not None and not sess.closed:
+        return sess
+    sess = aiohttp.ClientSession(
+        connector=aiohttp.UnixConnector(path=socket_path),
+        # Every reply comes from "localhost": do not keep cookies across calls.
+        cookie_jar=aiohttp.DummyCookieJar(),
+    )
+    hass.data[_SOCKET_SESSION_KEY] = sess
+
+    async def _close(_event) -> None:
+        await sess.close()
+
+    try:
+        from homeassistant.const import EVENT_HOMEASSISTANT_CLOSE
+
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_CLOSE, _close)
     except Exception:
         pass
-    return "hassio" in hass.config.components
+    return sess
+
+
+def _supervisor_transport(hass):
+    """Return (session, base_url, headers) for reaching the Supervisor, or None."""
+    socket_path = os.environ.get(_ENV_SOCKET)
+    token = os.environ.get(_ENV_TOKEN)
+    if not socket_path and not token:
+        return None
+    conn = _core_connection(hass)
+    if conn is not None:
+        return conn.session, str(conn.base_url).rstrip("/"), dict(conn.auth_headers)
+    if socket_path:
+        # The Supervisor knows Core by its socket; never send the token here.
+        return _socket_session(hass, socket_path), _SOCKET_BASE_URL, {}
+    return (
+        async_get_clientsession(hass),
+        _LEGACY_BASE_URL,
+        {"Authorization": f"Bearer {token}"},
+    )
 
 
 async def _sup(hass, method: str, path: str, body=None, timeout: int = 60):
     """Call the Supervisor. Returns (status, json) or None."""
-    token = os.environ.get("SUPERVISOR_TOKEN")
-    if not token:
+    import aiohttp
+
+    transport = _supervisor_transport(hass)
+    if transport is None:
         return None
-    sess = async_get_clientsession(hass)
+    sess, base_url, headers = transport
     try:
         async with sess.request(
             method.upper(),
-            f"http://supervisor{path}",
-            headers={"Authorization": f"Bearer {token}"},
+            f"{base_url}{path}",
+            headers=headers,
             json=body,
-            timeout=timeout,
+            timeout=aiohttp.ClientTimeout(total=timeout),
         ) as resp:
             try:
                 data = await resp.json(content_type=None)
